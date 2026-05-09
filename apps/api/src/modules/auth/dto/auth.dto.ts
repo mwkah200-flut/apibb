@@ -6,7 +6,6 @@ import {
     MinLength,
     MaxLength,
     Matches,
-    IsPhoneNumber,
 } from 'class-validator';
 
 export class SignupDto {
@@ -65,6 +64,19 @@ export class VerifyPhoneDto {
     code: string;
 }
 
+export class VerifyLoginOtpDto {
+    @ApiProperty({ example: 'user-uuid-here', description: 'User ID returned from login' })
+    @IsString()
+    @IsNotEmpty()
+    userId: string;
+
+    @ApiProperty({ example: '123456', description: '6-digit OTP code sent via SMS' })
+    @IsString()
+    @IsNotEmpty()
+    @Matches(/^\d{6}$/, { message: 'OTP must be a 6-digit code' })
+    code: string;
+}
+
 export class ResendOtpDto {
     @ApiProperty({ example: 'john@example.com or +201234567890' })
     @IsString()
@@ -105,11 +117,4 @@ export class RefreshTokenDto {
     @IsString()
     @IsNotEmpty()
     refreshToken: string;
-}
-
-export class SocialLoginDto {
-    @ApiProperty({ description: 'OAuth token from provider' })
-    @IsString()
-    @IsNotEmpty()
-    token: string;
 }

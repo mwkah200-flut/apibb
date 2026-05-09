@@ -15,11 +15,11 @@ import {
     SignupDto,
     LoginDto,
     VerifyPhoneDto,
+    VerifyLoginOtpDto,
     ForgotPasswordDto,
     ResetPasswordDto,
     RefreshTokenDto,
     ResendOtpDto,
-    SocialLoginDto,
 } from './dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser, CurrentUserData } from '../../common/decorators/current-user.decorator';
@@ -30,7 +30,7 @@ export class AuthController {
     constructor(private readonly authService: AuthService) { }
 
     @Post('signup')
-    @ApiOperation({ summary: 'Register a new user' })
+    @ApiOperation({ summary: 'Register a new user — no OTP is sent' })
     @ApiResponse({ status: 201, description: 'User registered successfully' })
     @ApiResponse({ status: 409, description: 'Email or phone already exists' })
     async signup(@Body() dto: SignupDto) {
@@ -40,11 +40,21 @@ export class AuthController {
     @Post('login')
     @HttpCode(HttpStatus.OK)
     @Throttle({ short: { limit: 5, ttl: 60000 } }) // 5 attempts per minute
-    @ApiOperation({ summary: 'Login with email/phone and password' })
-    @ApiResponse({ status: 200, description: 'Login successful' })
+    @ApiOperation({ summary: 'Login with email/phone and password — sends OTP to phone' })
+    @ApiResponse({ status: 200, description: 'Credentials verified, OTP sent to phone' })
     @ApiResponse({ status: 401, description: 'Invalid credentials' })
     async login(@Body() dto: LoginDto) {
         return this.authService.login(dto);
+    }
+
+    @Post('verify-login-otp')
+    @HttpCode(HttpStatus.OK)
+    @Throttle({ short: { limit: 5, ttl: 300000 } }) // 5 attempts per 5 minutes
+    @ApiOperation({ summary: 'Verify login OTP to complete authentication and receive tokens' })
+    @ApiResponse({ status: 200, description: 'Login successful, tokens returned' })
+    @ApiResponse({ status: 400, description: 'Invalid or expired OTP' })
+    async verifyLoginOtp(@Body() dto: VerifyLoginOtpDto) {
+        return this.authService.verifyLoginOtp(dto);
     }
 
     @Post('verify-phone')
@@ -52,7 +62,7 @@ export class AuthController {
     @ApiBearerAuth('JWT-auth')
     @HttpCode(HttpStatus.OK)
     @Throttle({ short: { limit: 5, ttl: 300000 } }) // 5 attempts per 5 minutes
-    @ApiOperation({ summary: 'Verify phone number with OTP' })
+    @ApiOperation({ summary: 'Verify phone number with OTP (for authenticated users)' })
     @ApiResponse({ status: 200, description: 'Phone verified successfully' })
     @ApiResponse({ status: 400, description: 'Invalid or expired OTP' })
     async verifyPhone(
@@ -65,7 +75,7 @@ export class AuthController {
     @Post('resend-otp')
     @HttpCode(HttpStatus.OK)
     @Throttle({ short: { limit: 3, ttl: 60000 } }) // 3 attempts per minute
-    @ApiOperation({ summary: 'Resend OTP code' })
+    @ApiOperation({ summary: 'Resend OTP code via SMS' })
     @ApiResponse({ status: 200, description: 'OTP sent successfully' })
     @ApiResponse({ status: 400, description: 'Cooldown period active' })
     async resendOtp(@Body() dto: ResendOtpDto) {
@@ -111,22 +121,5 @@ export class AuthController {
     ) {
         const token = req.headers.authorization?.split(' ')[1] || '';
         return this.authService.logout(user.id, token);
-    }
-
-    // Social login placeholders
-    @Post('google')
-    @HttpCode(HttpStatus.OK)
-    @ApiOperation({ summary: 'Login with Google (placeholder)' })
-    @ApiResponse({ status: 501, description: 'Not implemented' })
-    async googleLogin(@Body() dto: SocialLoginDto) {
-        return this.authService.googleLogin(dto.token);
-    }
-
-    @Post('facebook')
-    @HttpCode(HttpStatus.OK)
-    @ApiOperation({ summary: 'Login with Facebook (placeholder)' })
-    @ApiResponse({ status: 501, description: 'Not implemented' })
-    async facebookLogin(@Body() dto: SocialLoginDto) {
-        return this.authService.facebookLogin(dto.token);
     }
 }

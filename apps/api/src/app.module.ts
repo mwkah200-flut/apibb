@@ -8,6 +8,7 @@ import { ThrottlerGuard } from '@nestjs/throttler';
 import { PrismaModule } from './common/prisma/prisma.module';
 import { RedisModule } from './common/redis/redis.module';
 import { HealthModule } from './common/health/health.module';
+import { SmsModule } from './common/sms/sms.module';
 
 // Feature modules
 import { AuthModule } from './modules/auth/auth.module';
@@ -56,6 +57,7 @@ import { RolesGuard } from './common/guards/roles.guard';
         PrismaModule,
         RedisModule,
         HealthModule,
+        SmsModule,
 
         // Feature modules
         AuthModule,

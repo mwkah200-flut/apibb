@@ -12,10 +12,12 @@ import * as bcrypt from 'bcrypt';
 import { v4 as uuidv4 } from 'uuid';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RedisService } from '../../common/redis/redis.service';
+import { SmsService } from '../../common/sms/sms.service';
 import {
     SignupDto,
     LoginDto,
     VerifyPhoneDto,
+    VerifyLoginOtpDto,
     ForgotPasswordDto,
     ResetPasswordDto,
     RefreshTokenDto,
@@ -32,8 +34,12 @@ export class AuthService {
         private jwtService: JwtService,
         private configService: ConfigService,
         private redisService: RedisService,
+        private smsService: SmsService,
     ) { }
 
+    // ==========================================
+    // SIGNUP — No OTP, returns tokens immediately
+    // ==========================================
     async signup(dto: SignupDto) {
         // Check if email already exists
         const existingEmail = await this.prisma.user.findUnique({
@@ -78,19 +84,19 @@ export class AuthService {
             data: { userId: user.id },
         });
 
-        // Generate and send OTP
-        await this.generateAndSendOtp(user.id, user.phone);
-
-        // Generate tokens
+        // Generate tokens immediately — NO OTP during signup
         const tokens = await this.generateTokens(user.id, user.email, user.role);
 
         return {
             user,
             ...tokens,
-            message: 'Signup successful. Please verify your phone number.',
+            message: 'Account created successfully.',
         };
     }
 
+    // ==========================================
+    // LOGIN — Verify credentials, then send OTP
+    // ==========================================
     async login(dto: LoginDto) {
         // Find user by email or phone
         const user = await this.prisma.user.findFirst({
@@ -103,16 +109,82 @@ export class AuthService {
         });
 
         if (!user) {
-            throw new UnauthorizedException('Invalid credentials');
+            throw new UnauthorizedException('Invalid email/phone or password');
         }
 
         // Verify password
         const isPasswordValid = await bcrypt.compare(dto.password, user.passwordHash);
         if (!isPasswordValid) {
-            throw new UnauthorizedException('Invalid credentials');
+            throw new UnauthorizedException('Invalid email/phone or password');
         }
 
-        // Generate tokens
+        // Generate and send OTP to user's phone
+        const smsSent = await this.generateAndSendOtp(user.id, user.phone);
+
+        // Mask phone for response (e.g., +20123****890)
+        const maskedPhone = this.maskPhone(user.phone);
+
+        return {
+            requiresOtp: true,
+            userId: user.id,
+            phone: maskedPhone,
+            smsSent,
+            message: smsSent
+                ? `A verification code has been sent to ${maskedPhone}`
+                : `Verification code generated for ${maskedPhone}. Check server logs if SMS was not received.`,
+        };
+    }
+
+    // ==========================================
+    // VERIFY LOGIN OTP — Completes the login flow
+    // ==========================================
+    async verifyLoginOtp(dto: VerifyLoginOtpDto) {
+        const { userId, code } = dto;
+
+        // Verify user exists
+        const user = await this.prisma.user.findUnique({
+            where: { id: userId },
+        });
+        if (!user) {
+            throw new BadRequestException('Invalid verification request');
+        }
+
+        // Check attempt limit
+        const attempts = await this.redisService.getOtpAttempts(userId);
+        const maxAttempts = this.configService.get<number>('OTP_MAX_ATTEMPTS', 5);
+
+        if (attempts >= maxAttempts) {
+            throw new BadRequestException(
+                'Too many failed attempts. Please request a new code.',
+            );
+        }
+
+        // Get stored OTP from Redis
+        const storedOtp = await this.redisService.getOtp(userId);
+        if (!storedOtp) {
+            throw new BadRequestException('Verification code expired. Please request a new one.');
+        }
+
+        // Verify OTP
+        if (storedOtp !== code) {
+            await this.redisService.incrementOtpAttempts(userId);
+            const remaining = maxAttempts - attempts - 1;
+            throw new BadRequestException(
+                `Invalid verification code. ${remaining} attempt${remaining !== 1 ? 's' : ''} remaining.`,
+            );
+        }
+
+        // OTP valid — clean up Redis
+        await this.redisService.deleteOtp(userId);
+        await this.redisService.resetOtpAttempts(userId);
+
+        // Mark phone as verified
+        await this.prisma.user.update({
+            where: { id: userId },
+            data: { isPhoneVerified: true },
+        });
+
+        // Generate tokens — login is now complete
         const tokens = await this.generateTokens(user.id, user.email, user.role);
 
         return {
@@ -122,12 +194,16 @@ export class AuthService {
                 phone: user.phone,
                 fullName: user.fullName,
                 role: user.role,
-                isPhoneVerified: user.isPhoneVerified,
+                isPhoneVerified: true,
             },
             ...tokens,
+            message: 'Login successful',
         };
     }
 
+    // ==========================================
+    // VERIFY PHONE — For already authenticated users
+    // ==========================================
     async verifyPhone(dto: VerifyPhoneDto, userId: string) {
         // Check attempt limit
         const attempts = await this.redisService.getOtpAttempts(userId);
@@ -135,20 +211,20 @@ export class AuthService {
 
         if (attempts >= maxAttempts) {
             throw new BadRequestException(
-                'Too many failed attempts. Please request a new OTP.',
+                'Too many failed attempts. Please request a new code.',
             );
         }
 
         // Get stored OTP from Redis
         const storedOtp = await this.redisService.getOtp(userId);
         if (!storedOtp) {
-            throw new BadRequestException('OTP expired or not found. Please request a new one.');
+            throw new BadRequestException('Verification code expired. Please request a new one.');
         }
 
         // Verify OTP
         if (storedOtp !== dto.code) {
             await this.redisService.incrementOtpAttempts(userId);
-            throw new BadRequestException('Invalid OTP code');
+            throw new BadRequestException('Invalid verification code');
         }
 
         // Update user phone verification status
@@ -164,6 +240,9 @@ export class AuthService {
         return { message: 'Phone verified successfully' };
     }
 
+    // ==========================================
+    // RESEND OTP — With 30s cooldown and SMS delivery
+    // ==========================================
     async resendOtp(dto: ResendOtpDto) {
         const user = await this.prisma.user.findFirst({
             where: {
@@ -172,7 +251,7 @@ export class AuthService {
         });
 
         if (!user) {
-            throw new NotFoundException('User not found');
+            throw new NotFoundException('No account found with that email or phone number');
         }
 
         // Check cooldown
@@ -180,16 +259,27 @@ export class AuthService {
         if (isInCooldown) {
             const ttl = await this.redisService.getCooldownTtl(user.id);
             throw new BadRequestException(
-                `Please wait ${ttl} seconds before requesting a new OTP`,
+                `Please wait ${ttl} seconds before requesting a new code`,
             );
         }
 
-        // Generate and send OTP
-        await this.generateAndSendOtp(user.id, user.phone);
+        // Generate and send OTP via SMS
+        const smsSent = await this.generateAndSendOtp(user.id, user.phone);
 
-        return { message: 'OTP sent successfully' };
+        const maskedPhone = this.maskPhone(user.phone);
+
+        return {
+            message: smsSent
+                ? `Verification code sent to ${maskedPhone}`
+                : `Verification code generated. Check server logs if SMS was not received.`,
+            smsSent,
+            cooldownSeconds: this.configService.get<number>('OTP_RESEND_COOLDOWN_SECONDS', 30),
+        };
     }
 
+    // ==========================================
+    // FORGOT PASSWORD
+    // ==========================================
     async forgotPassword(dto: ForgotPasswordDto) {
         const user = await this.prisma.user.findUnique({
             where: { email: dto.email.toLowerCase() },
@@ -217,7 +307,6 @@ export class AuthService {
         });
 
         // In production, send email with reset link
-        // For now, log the token
         const frontendUrl = this.configService.get('FRONTEND_URL');
         const resetLink = `${frontendUrl}/reset-password?token=${resetToken}`;
         this.logger.log(`Password reset link: ${resetLink}`);
@@ -229,6 +318,9 @@ export class AuthService {
         };
     }
 
+    // ==========================================
+    // RESET PASSWORD
+    // ==========================================
     async resetPassword(dto: ResetPasswordDto) {
         // Find valid reset token
         const resetToken = await this.prisma.passwordResetToken.findFirst({
@@ -241,7 +333,7 @@ export class AuthService {
         });
 
         if (!resetToken) {
-            throw new BadRequestException('Invalid or expired reset token');
+            throw new BadRequestException('Invalid or expired reset link. Please request a new one.');
         }
 
         // Hash new password
@@ -264,9 +356,12 @@ export class AuthService {
             }),
         ]);
 
-        return { message: 'Password reset successfully' };
+        return { message: 'Password reset successfully. You can now log in with your new password.' };
     }
 
+    // ==========================================
+    // REFRESH TOKEN
+    // ==========================================
     async refreshToken(dto: RefreshTokenDto) {
         try {
             // Verify refresh token
@@ -291,7 +386,7 @@ export class AuthService {
             });
 
             if (!storedToken) {
-                throw new UnauthorizedException('Invalid or expired refresh token');
+                throw new UnauthorizedException('Session expired. Please log in again.');
             }
 
             // Rotate refresh token - revoke old one
@@ -315,10 +410,16 @@ export class AuthService {
 
             return tokens;
         } catch (error) {
-            throw new UnauthorizedException('Invalid or expired refresh token');
+            if (error instanceof UnauthorizedException) {
+                throw error;
+            }
+            throw new UnauthorizedException('Session expired. Please log in again.');
         }
     }
 
+    // ==========================================
+    // LOGOUT
+    // ==========================================
     async logout(userId: string, accessToken: string) {
         // Revoke all refresh tokens for this user
         await this.prisma.refreshToken.updateMany({
@@ -327,7 +428,6 @@ export class AuthService {
         });
 
         // Blacklist the current access token
-        // Get token expiration from JWT
         const decoded = this.jwtService.decode(accessToken) as JwtPayload;
         if (decoded?.exp) {
             const expiresIn = decoded.exp - Math.floor(Date.now() / 1000);
@@ -339,18 +439,9 @@ export class AuthService {
         return { message: 'Logged out successfully' };
     }
 
-    // Social login placeholders
-    async googleLogin(token: string) {
-        // TODO: Implement Google OAuth verification
-        throw new BadRequestException('Google login not yet implemented');
-    }
-
-    async facebookLogin(token: string) {
-        // TODO: Implement Facebook OAuth verification
-        throw new BadRequestException('Facebook login not yet implemented');
-    }
-
-    // Helper methods
+    // ==========================================
+    // HELPER METHODS
+    // ==========================================
     private async generateTokens(userId: string, email: string, role: string) {
         const accessPayload: JwtPayload = {
             sub: userId,
@@ -392,7 +483,7 @@ export class AuthService {
         return { accessToken, refreshToken };
     }
 
-    private async generateAndSendOtp(userId: string, phone: string) {
+    private async generateAndSendOtp(userId: string, phone: string): Promise<boolean> {
         // Generate 6-digit OTP
         const otp = Math.floor(100000 + Math.random() * 900000).toString();
 
@@ -403,18 +494,31 @@ export class AuthService {
         );
         await this.redisService.setOtp(userId, otp, expirationMinutes);
 
-        // Set resend cooldown
+        // Set resend cooldown (30 seconds)
         const cooldownSeconds = this.configService.get<number>(
             'OTP_RESEND_COOLDOWN_SECONDS',
-            60,
+            30,
         );
         await this.redisService.setResendCooldown(userId, cooldownSeconds);
 
-        // In production, send SMS
-        // For now, log the OTP
-        this.logger.log(`OTP for ${phone}: ${otp}`);
+        // Send OTP via SMS using Twilio
+        try {
+            const sent = await this.smsService.sendOtp(phone, otp);
+            if (!sent) {
+                this.logger.warn(`SMS not delivered to ${phone}. OTP stored in Redis for verification.`);
+            }
+            return sent;
+        } catch (error) {
+            this.logger.error(`Failed to send OTP SMS to ${phone}: ${error.message}`);
+            // OTP is still stored in Redis — user can still verify if they see server logs (dev mode)
+            return false;
+        }
+    }
 
-        // Return OTP in development for testing
-        return process.env.NODE_ENV !== 'production' ? otp : undefined;
+    private maskPhone(phone: string): string {
+        if (phone.length <= 6) return phone;
+        const start = phone.slice(0, phone.length - 6);
+        const end = phone.slice(-3);
+        return `${start}***${end}`;
     }
 }
