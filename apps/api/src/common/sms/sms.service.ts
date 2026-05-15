@@ -38,6 +38,9 @@ export class SmsService {
      * Returns true if SMS was sent successfully, false otherwise.
      */
     async sendOtp(phone: string, code: string): Promise<boolean> {
+
+        this.logger.log(`📲 Sending OTP to: ${phone} | code: ${code}`);
+        this.logger.log(`📡 Twilio Config: ${this.isConfigured}`);
         const messageBody = `Your Bite Back verification code is: ${code}. It expires in 5 minutes. Do not share this code.`;
 
         if (!this.isConfigured) {
@@ -58,11 +61,12 @@ export class SmsService {
                 `SMS sent successfully to ${phone} (SID: ${message.sid})`,
             );
             return true;
-        } catch (error) {
+        } catch (error: any) {
             this.logger.error(
-                `Failed to send SMS to ${phone}: ${error.message}`,
-                error.stack,
+                `Failed to send SMS to ${phone}: ${error?.message || JSON.stringify(error)}`,
+                error?.stack,
             );
+
             return false;
         }
     }

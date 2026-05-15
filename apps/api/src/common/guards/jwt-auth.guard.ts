@@ -57,13 +57,12 @@ export class JwtAuthGuard implements CanActivate {
             }
 
             // Attach user to request
-            request['user'] = {
-                id: user.id,
-                email: user.email,
-                role: user.role,
-                isPhoneVerified: user.isPhoneVerified,
-            };
-
+           (request as any).user = {
+  id: user.id,
+  email: user.email,
+  role: user.role,
+  isPhoneVerified: user.isPhoneVerified,
+};
             return true;
         } catch (error) {
             if (error instanceof UnauthorizedException) {

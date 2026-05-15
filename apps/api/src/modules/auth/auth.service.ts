@@ -97,43 +97,73 @@ export class AuthService {
     // ==========================================
     // LOGIN — Verify credentials, then send OTP
     // ==========================================
-    async login(dto: LoginDto) {
-        // Find user by email or phone
-        const user = await this.prisma.user.findFirst({
-            where: {
-                OR: [
-                    { email: dto.emailOrPhone.toLowerCase() },
-                    { phone: dto.emailOrPhone },
-                ],
-            },
-        });
+   async login(dto: LoginDto) {
 
-        if (!user) {
-            throw new UnauthorizedException('Invalid email/phone or password');
-        }
+    const user = await this.prisma.user.findFirst({
+        where: {
+            OR: [
+                { email: dto.emailOrPhone.toLowerCase() },
+                { phone: dto.emailOrPhone },
+            ],
+        },
+    });
 
-        // Verify password
-        const isPasswordValid = await bcrypt.compare(dto.password, user.passwordHash);
-        if (!isPasswordValid) {
-            throw new UnauthorizedException('Invalid email/phone or password');
-        }
+    if (!user) {
+        throw new UnauthorizedException(
+            'Invalid email/phone or password',
+        );
+    }
 
-        // Generate and send OTP to user's phone
-        const smsSent = await this.generateAndSendOtp(user.id, user.phone);
+    const isPasswordValid = await bcrypt.compare(
+        dto.password,
+        user.passwordHash,
+    );
 
-        // Mask phone for response (e.g., +20123****890)
-        const maskedPhone = this.maskPhone(user.phone);
+    if (!isPasswordValid) {
+        throw new UnauthorizedException(
+            'Invalid email/phone or password',
+        );
+    }
+
+    if (user.isPhoneVerified) {
+
+        const tokens = await this.generateTokens(
+            user.id,
+            user.email,
+            user.role,
+        );
 
         return {
-            requiresOtp: true,
-            userId: user.id,
-            phone: maskedPhone,
-            smsSent,
-            message: smsSent
-                ? `A verification code has been sent to ${maskedPhone}`
-                : `Verification code generated for ${maskedPhone}. Check server logs if SMS was not received.`,
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+            user: {
+                id: user.id,
+                fullName: user.fullName,
+                email: user.email,
+                phone: user.phone,
+                role: user.role,
+                isPhoneVerified: user.isPhoneVerified,
+            },
         };
     }
+
+    const smsSent = await this.generateAndSendOtp(
+        user.id,
+        user.phone,
+    );
+
+    const maskedPhone = this.maskPhone(user.phone);
+
+    return {
+        requiresOtp: true,
+        userId: user.id,
+        phone: maskedPhone,
+        smsSent,
+        message: smsSent
+            ? `A verification code has been sent to ${maskedPhone}`
+            : `Verification code generated for ${maskedPhone}. Check server logs if SMS was not received.`,
+    };
+}
 
     // ==========================================
     // VERIFY LOGIN OTP — Completes the login flow
@@ -508,8 +538,8 @@ export class AuthService {
                 this.logger.warn(`SMS not delivered to ${phone}. OTP stored in Redis for verification.`);
             }
             return sent;
-        } catch (error) {
-            this.logger.error(`Failed to send OTP SMS to ${phone}: ${error.message}`);
+        } catch (error: any) {
+            this.logger.error(`Failed to send OTP SMS to ${phone}: ${error?.message || JSON.stringify(error)}`);
             // OTP is still stored in Redis — user can still verify if they see server logs (dev mode)
             return false;
         }
